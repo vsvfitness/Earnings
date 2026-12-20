@@ -1,0 +1,192 @@
+name: Earnings Monitor to Google Drive
+
+on:
+  schedule:
+    # 04:05 UTC = 06:05 AM (UTC+2) — morning run, catches all US after-hours earnings before morning
+    - cron: '5 4 * * *'
+    # 18:35 UTC = 20:35 PM (UTC+2) — off-peak evening run, catches all US pre-market earnings
+    - cron: '35 18 * * *'
+  workflow_dispatch:
+    inputs:
+      tickers:
+        description: 'Optional: comma-separated tickers to check (leave empty for all tickers)'
+        required: false
+        default: ''
+      remove_tickers:
+        description: 'Optional: comma-separated tickers to remove from Google Drive & sync tickers.txt'
+        required: false
+        default: ''
+      backfill_merged:
+        description: 'Optional: set to "true" to build _<TICKER> - <Period>.pdf for all folders currently in Google Drive'
+        required: false
+        default: ''
+      update_calendar_only:
+        description: 'Optional: set to "true" to only update calendar.txt and upload to Google Drive'
+        required: false
+        default: ''
+      backfill_slides:
+        description: 'Optional: set to "true" to re-check missing slides.pdf for latest quarter across all tickers'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: earnings-monitor
+  cancel-in-progress: false
+
+jobs:
+  sync-earnings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure rclone is installed & configured
+        env:
+          GDRIVE_RCLONE_TOKEN: ${{ secrets.GDRIVE_RCLONE_TOKEN }}
+        run: |
+          if ! command -v rclone &> /dev/null; then
+            sudo -v ; curl https://rclone.org/install.sh | sudo bash
+          fi
+          mkdir -p ~/.config/rclone
+          cat <<EOF > ~/.config/rclone/rclone.conf
+          [gdrive]
+          type = drive
+          scope = drive
+          token = ${GDRIVE_RCLONE_TOKEN}
+          EOF
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Remove requested tickers from Google Drive & update tickers.txt
+        if: ${{ inputs.remove_tickers != '' }}
+        env:
+          REMOVE_LIST: ${{ inputs.remove_tickers }}
+        run: |
+          if rclone lsf "gdrive:Earnings/tickers.txt" | grep -q "tickers.txt"; then
+            rclone copyto "gdrive:Earnings/tickers.txt" ./tickers.txt
+            tr -d '\r' < ./tickers.txt > ./tickers.clean && mv ./tickers.clean ./tickers.txt
+          else
+            echo "ERROR: Earnings/tickers.txt not found on Google Drive."
+            exit 1
+          fi
+          IFS=',' read -ra ADDR <<< "$REMOVE_LIST"
+          for raw in "${ADDR[@]}"; do
+            T=$(echo "$raw" | xargs | tr '[:lower:]' '[:upper:]')
+            if [ -n "$T" ]; then
+              echo "Purging gdrive:Earnings/$T ..."
+              rclone purge "gdrive:Earnings/$T" || true
+              rclone delete "gdrive:Earnings/00_Latest" --include "* - ${T} (*).pdf" --include "* - ${T}.pdf" || true
+              grep -ivx "$T" ./tickers.txt > ./tickers.tmp || true
+              mv ./tickers.tmp ./tickers.txt
+            fi
+          done
+          rclone copyto ./tickers.txt "gdrive:Earnings/tickers.txt"
+
+      - name: Setup Node.js
+        if: ${{ inputs.remove_tickers == '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies & build
+        if: ${{ inputs.remove_tickers == '' }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: Backfill merged All-in-One PDFs across Google Drive
+        if: ${{ inputs.remove_tickers == '' && inputs.backfill_merged == 'true' }}
+        run: |
+          echo "Downloading source PDFs and metadata from Google Drive..."
+          rclone copy "gdrive:Earnings" "./data" --include "transcript.pdf" --include "report.pdf" --include "slides.pdf" --include "*.json" --transfers 16 --stats-one-line -v
+          node dist/cli.js merge-all --force --resolve-dates
+          echo "Purging obsolete undated merged PDFs from Google Drive..."
+          rclone delete "gdrive:Earnings" --include "_*.pdf" --exclude "*(*)*.pdf" -v || true
+          echo "Uploading merged dated All-in-One packages to Google Drive..."
+          rclone copy "./data" "gdrive:Earnings" --include "_*.pdf" --transfers 12 --stats-one-line -v
+
+      - name: Install Playwright Chromium
+        if: ${{ inputs.remove_tickers == '' && inputs.backfill_merged != 'true' && inputs.update_calendar_only != 'true' }}
+        run: npx playwright install --with-deps chromium
+
+      - name: Sync tickers.txt & fetch Google Drive inventory
+        if: ${{ inputs.remove_tickers == '' && inputs.backfill_merged != 'true' }}
+        run: |
+          rclone mkdir "gdrive:Earnings"
+          rclone mkdir "gdrive:Earnings/00_System"
+          if rclone lsf "gdrive:Earnings/tickers.txt" | grep -q "tickers.txt"; then
+            echo "Downloading tickers.txt from Google Drive (Earnings/tickers.txt)..."
+            rclone copyto "gdrive:Earnings/tickers.txt" ./tickers.txt
+            cp ./tickers.txt ./tickers.orig.txt
+          else
+            echo "ERROR: Earnings/tickers.txt not found on Google Drive."
+            exit 1
+          fi
+          rclone copyto "gdrive:Earnings/00_System/stockanalysis_company_map.json" ./stockanalysis_company_map.json || true
+          rclone copyto "gdrive:Earnings/00_System/ir_sources_map.json" ./ir_sources_map.json || true
+          rclone lsjson -R --files-only --fast-list "gdrive:Earnings" > drive_inventory.json
+
+      - name: Update and Upload Earnings Calendar to Google Drive
+        if: ${{ inputs.remove_tickers == '' && inputs.backfill_merged != 'true' }}
+        timeout-minutes: 2
+        run: |
+          node dist/cli.js update-calendar || true
+          if [ -f "calendar.txt" ]; then
+            rclone copyto ./calendar.txt "gdrive:Earnings/calendar.txt" -v
+          fi
+
+      - name: Run Earnings Downloader (Transcript + Report + Slides + Merged PDF)
+        if: ${{ inputs.remove_tickers == '' && inputs.backfill_merged != 'true' && inputs.update_calendar_only != 'true' }}
+        timeout-minutes: 35
+        env:
+          HEADLESS: 'true'
+          CONCURRENCY: '4'
+          TICKER_INPUT: ${{ inputs.tickers }}
+          BACKFILL_SLIDES: ${{ inputs.backfill_slides }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "$BACKFILL_SLIDES" = "true" ]; then
+            EXTRA_ARGS="--backfill-slides"
+          fi
+          if [ -n "$TICKER_INPUT" ]; then
+            node dist/cli.js monitor --inventory drive_inventory.json --tickers "$TICKER_INPUT" $EXTRA_ARGS
+          else
+            node dist/cli.js monitor --inventory drive_inventory.json $EXTRA_ARGS
+          fi
+
+      - name: Upload newly downloaded & merged PDFs to Google Drive (Earnings/<TICKER>/<Qx YYYY>/)
+        if: ${{ inputs.remove_tickers == '' && inputs.backfill_merged != 'true' && inputs.update_calendar_only != 'true' }}
+        run: |
+          if [ -d "./data" ]; then
+            rclone copy "./data" "gdrive:Earnings" --include "*.pdf" --transfers 8 --stats-one-line -v
+          else
+            echo "No new local PDFs to upload."
+          fi
+
+      - name: Send Telegram Notification
+        if: ${{ inputs.remove_tickers == '' && inputs.backfill_merged != 'true' && inputs.update_calendar_only != 'true' && inputs.backfill_slides != 'true' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          node dist/cli.js notify-telegram || true
+
+      - name: Persist updated URL caches & tickers.txt to Google Drive
+        if: ${{ inputs.remove_tickers == '' && inputs.backfill_merged != 'true' && inputs.update_calendar_only != 'true' }}
+        run: |
+          if [ -f ./tickers.txt ] && [ -f ./tickers.orig.txt ] && ! cmp -s ./tickers.txt ./tickers.orig.txt; then
+            echo "Uploading updated tickers.txt to Google Drive..."
+            rclone copyto ./tickers.txt "gdrive:Earnings/tickers.txt"
+          fi
+          rclone mkdir "gdrive:Earnings/00_System"
+          if [ -f ./stockanalysis_company_map.json ]; then
+            rclone copyto ./stockanalysis_company_map.json "gdrive:Earnings/00_System/stockanalysis_company_map.json"
+          fi
+          if [ -f ./ir_sources_map.json ]; then
+            rclone copyto ./ir_sources_map.json "gdrive:Earnings/00_System/ir_sources_map.json"
+          fi
