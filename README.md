@@ -40,14 +40,14 @@ Earnings/
 
 ## Cloud Automation (GitHub Actions)
 - **Daily World News (`.github/workflows/daily-news.yml`)**:
-  - Runs Mon–Sat around `07:45 Europe/Tallinn` with automatic winter/summer (DST) gating (`04:35 UTC` in EEST, `05:35 UTC` in EET).
+  - Dispatched via Google Apps Script (`telegram_bot/scheduler_apps_script.js`) Mon–Sat around `07:35 Europe/Tallinn` (avoiding GitHub cron queue delays) and supports manual **Run workflow**.
   - Pulls 20 business, markets, energy, macro, and tech RSS feeds (15 open-access full-text outlets + 5 reference outlets WSJ/MarketWatch/NYT) plus today's verified macro calendar (`Europe/Tallinn` times from TradingView with ForexFactory fallback).
   - Curates a full-length NotebookLM source dossier (`Earnings/00_Daily_News/YYYY-MM-DD - Daily News.pdf`, ~20–35 pages: Russian executive briefing + macro calendar + ToC + paywalled highlights + 18 full verbatim English articles) via the free **Gemini API** tier (`GEMINI_API_KEY`), auto-pruning daily PDFs older than 30 days, and sends a concise Russian summary to Telegram.
 - **Weekly World News Recap (`.github/workflows/weekly-news.yml`)**:
-  - Runs Sundays around `07:45 Europe/Tallinn` with automatic DST gating.
+  - Dispatched via Google Apps Script Sundays around `07:35 Europe/Tallinn`.
   - Combines the past week's daily briefing front pages, 7-day business/tech RSS, and next week's macro calendar into a full-length `YYYY-MM-DD - Weekly Recap.pdf` (~30–45 pages, 24 full articles, auto-pruning weekly recaps older than 60 days) and Telegram digest.
 - **Earnings Pipeline (`.github/workflows/earnings-monitor.yml`)**:
-  - Runs twice daily (`04:05 UTC` / `06:05` UTC+2 and `18:35 UTC` / `20:35` UTC+2) and supports manual **Run workflow** inputs (`tickers`, `remove_tickers`, `backfill_merged`, `update_calendar_only`, `backfill_slides`).
+  - Dispatched twice daily via Google Apps Script (`~06:15` and `~20:30 Europe/Tallinn`) and supports manual **Run workflow** inputs (`tickers`, `remove_tickers`, `backfill_merged`, `update_calendar_only`, `backfill_slides`).
   - Reads `Earnings/tickers.txt` directly from Google Drive, updates `calendar.txt`, downloads missing PDFs for the latest 4 quarters per ticker, uploads merged packages, and sends `Earnings Update` summaries with inline download buttons to Telegram.
   - Uses `GDRIVE_RCLONE_TOKEN`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_CHAT_ID` in GitHub Repository Secrets.
 

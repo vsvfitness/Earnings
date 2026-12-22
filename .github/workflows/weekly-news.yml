@@ -1,11 +1,6 @@
 name: Weekly World News Recap
 
 on:
-  schedule:
-    # Sunday Summer EEST (UTC+3): 04:35 UTC = 07:35 Europe/Tallinn (~07:45 with cron queue/runtime)
-    - cron: '35 4 * * 0'
-    # Sunday Winter EET (UTC+2): 05:35 UTC = 07:35 Europe/Tallinn (~07:45 with cron queue/runtime)
-    - cron: '35 5 * * 0'
   workflow_dispatch:
     inputs:
       skip_telegram:
@@ -27,53 +22,26 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - name: Check Europe/Tallinn DST schedule gate
-        id: dst_gate
-        run: |
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "Manual dispatch detected — proceeding."
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          OFFSET=$(TZ=Europe/Tallinn date +%z)
-          SCHED="${{ github.event.schedule }}"
-          echo "Schedule='$SCHED', Europe/Tallinn offset='$OFFSET'"
-
-          if [ "$SCHED" = "35 4 * * 0" ] && [ "$OFFSET" = "+0300" ]; then
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-          elif [ "$SCHED" = "35 5 * * 0" ] && [ "$OFFSET" = "+0200" ]; then
-            echo "should_run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Skipping non-matching DST cron slot."
-            echo "should_run=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Checkout repository
-        if: steps.dst_gate.outputs.should_run == 'true'
         uses: actions/checkout@v4
 
       - name: Setup Node.js
-        if: steps.dst_gate.outputs.should_run == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
 
       - name: Install dependencies & build
-        if: steps.dst_gate.outputs.should_run == 'true'
         run: |
           npm ci
           npm run build
 
       - name: Install Playwright Chromium & Cyrillic fonts
-        if: steps.dst_gate.outputs.should_run == 'true'
         run: |
           npx playwright install --with-deps chromium
           sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
 
       - name: Ensure rclone is installed & configured
-        if: steps.dst_gate.outputs.should_run == 'true'
         env:
           GDRIVE_RCLONE_TOKEN: ${{ secrets.GDRIVE_RCLONE_TOKEN }}
         run: |
@@ -90,13 +58,11 @@ jobs:
           chmod 600 ~/.config/rclone/rclone.conf
 
       - name: Download last 8 days of daily PDFs from Google Drive
-        if: steps.dst_gate.outputs.should_run == 'true'
         run: |
           mkdir -p ./output/weekly_archive
           rclone copy "gdrive:Earnings/00_Daily_News" "./output/weekly_archive" --include "* - Daily News.pdf" --max-age 8d -v || true
 
       - name: Generate Weekly Recap PDF & Telegram summary
-        if: steps.dst_gate.outputs.should_run == 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           HEADLESS: 'true'
@@ -104,14 +70,13 @@ jobs:
           node dist/cli.js weekly-news --out-dir ./output/weekly_news --archive-dir ./output/weekly_archive --skip-telegram
 
       - name: Upload Weekly Recap PDF to Google Drive (Earnings/00_Daily_News) & prune >60d
-        if: steps.dst_gate.outputs.should_run == 'true'
         run: |
           rclone mkdir "gdrive:Earnings/00_Daily_News"
           rclone copy "./output/weekly_news" "gdrive:Earnings/00_Daily_News" --include "*.pdf" -v
           rclone delete "gdrive:Earnings/00_Daily_News" --min-age 60d --include "* - Weekly Recap.pdf" -v || true
 
       - name: Send Weekly Recap Summary to Telegram
-        if: steps.dst_gate.outputs.should_run == 'true' && inputs.skip_telegram != true
+        if: inputs.skip_telegram != true
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

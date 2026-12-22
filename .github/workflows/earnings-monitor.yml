@@ -1,11 +1,6 @@
 name: Earnings Monitor to Google Drive
 
 on:
-  schedule:
-    # 04:05 UTC = 06:05 AM (UTC+2) — morning run, catches all US after-hours earnings before morning
-    - cron: '5 4 * * *'
-    # 18:35 UTC = 20:35 PM (UTC+2) — off-peak evening run, catches all US pre-market earnings
-    - cron: '35 18 * * *'
   workflow_dispatch:
     inputs:
       tickers:
