@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { GoogleGenAI } from '@google/genai';
 import { PDF } from '@libpdf/core';
-import { getBrowserContext } from './browserUtils';
+import { getBrowserContext, withTimeout } from './browserUtils';
 import { validatePdfFile } from './slides';
 import { sendTelegramMessage } from './notifier';
 import { DAILY_NEWS_FOLDER_NAME } from './merger';
@@ -555,7 +555,7 @@ export async function fetchAllRssItems(opts: {
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const xml = await res.text();
+      const xml = await withTimeout(res.text(), 12_000, `RSS body ${feed.source}`);
       const allItems = parseXmlItems(xml, feed);
       const recentItems = allItems.filter(
         (item) => item.pubDateMs !== null && nowMs - item.pubDateMs <= maxAgeMs && item.pubDateMs <= nowMs + 3_600_000
@@ -882,24 +882,41 @@ async function callGeminiWithFallback(
     throw new Error('GEMINI_API_KEY environment variable is not set.');
   }
 
-  const client = new GoogleGenAI({ apiKey: key });
+  const client = new GoogleGenAI({
+    apiKey: key,
+    httpOptions: {
+      timeout: 60_000,
+      retryOptions: { attempts: 1 }
+    }
+  });
   const errors: string[] = [];
 
-  for (const model of FREE_TIER_MODELS) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
+  for (let pass = 1; pass <= 2; pass++) {
+    for (const model of FREE_TIER_MODELS) {
+      const startedAt = Date.now();
       try {
-        console.log(`[Gemini] Requesting ${label} curation from ${model} (attempt ${attempt}/2)...`);
-        const interaction = await client.interactions.create({
-          model,
-          store: false,
-          system_instruction: systemInstruction,
-          input: inputPrompt,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: BRIEFING_JSON_SCHEMA
-          }
-        });
+        console.log(`[Gemini] Requesting ${label} curation from ${model} (pass ${pass}/2)...`);
+        const interaction = await withTimeout(
+          client.interactions.create(
+            {
+              model,
+              store: false,
+              system_instruction: systemInstruction,
+              input: inputPrompt,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: BRIEFING_JSON_SCHEMA
+              }
+            },
+            {
+              timeout_ms: 60_000,
+              retries: { strategy: 'none' }
+            }
+          ),
+          65_000,
+          `Gemini ${model}`
+        );
 
         const rawText = extractInteractionText(interaction);
         if (!rawText) {
@@ -908,19 +925,20 @@ async function callGeminiWithFallback(
 
         const parsed = JSON.parse(stripJsonCodeFences(rawText));
         const briefing = validateBriefing(parsed);
-        console.log(`[Gemini] Successfully curated ${label} using ${model}.`);
+        const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+        console.log(`[Gemini] Successfully curated ${label} using ${model} in ${elapsedSec}s.`);
         return { briefing, modelUsed: model };
       } catch (err: any) {
+        const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
         const summary = sanitizeErrorSummary(err);
-        console.warn(`[Gemini] ${model} attempt ${attempt}/2 failed: ${summary}`);
-        errors.push(`${model}#${attempt}: ${summary}`);
-
-        if (attempt === 1 && isTransientGeminiError(err)) {
-          await new Promise((resolve) => setTimeout(resolve, 4000));
-          continue;
-        }
-        break;
+        console.warn(`[Gemini] ${model} pass ${pass}/2 failed after ${elapsedSec}s: ${summary}`);
+        errors.push(`${model}#${pass} (${elapsedSec}s): ${summary}`);
       }
+    }
+
+    if (pass === 1) {
+      console.warn('[Gemini] All free-tier models failed on pass 1/2; waiting 8s before pass 2/2...');
+      await new Promise((resolve) => setTimeout(resolve, 8_000));
     }
   }
 

@@ -1,3 +1,5 @@
+import { withTimeout } from './browserUtils';
+
 export interface ArticleBlock {
   type: 'heading' | 'paragraph' | 'quote' | 'bullet';
   text: string;
@@ -206,7 +208,7 @@ export async function fetchFullArticle(candidate: ArticleCandidate): Promise<Ext
       return null;
     }
 
-    const html = await res.text();
+    const html = await withTimeout(res.text(), 10_000, `Article body ${candidate.source}`);
     const blocks = extractBlocksFromHtml(html);
     if (!blocks) return null;
 
