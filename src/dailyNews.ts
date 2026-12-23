@@ -235,15 +235,38 @@ export const RSS_FEEDS: RssFeedConfig[] = [
   }
 ];
 
-// Prioritize gemini-3.8-flash on Free Tier (fast & reliable); keep Hydrogen and Flash-Lite as fallbacks
-const FREE_TIER_MODELS = ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+// 5 distinct stable Free Tier models (avoid deprecated aliases & paid-only models)
+const FREE_TIER_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite'
+];
+const GEMINI_PASS_DELAYS_MS = [25_000, 60_000]; // 3 total passes (pass 1 -> 25s -> pass 2 -> 60s -> pass 3)
+const GEMINI_CALL_TIMEOUT_MS = 55_000;
+const GEMINI_OUTER_TIMEOUT_MS = 60_000;
+const MAX_TOTAL_GEMINI_MS = 8 * 60 * 1000; // Hard 8-minute ceiling across all passes
 const FALLBACK_ITEMS_PER_FEED = 8;
 const TELEGRAM_SAFE_MAX_LENGTH = 3850;
 const ARCHIVE_DAY_TEXT_LIMIT = 4500;
 const ARCHIVE_FRONT_PAGES_LIMIT = 4;
 
-const FALLBACK_BLOCK_PATTERN =
-  /\b(epstein|melania|election|senate hearing|democrat|republican|weapons package|arms sale|espionage|spies|sabotage|murder|shooting|gift guide|black friday|cyber monday|deals?|best gifts|box office|movie review|world cup|avengers|celebrity|horoscope)\b/i;
+const HARD_BLOCK_PATTERN =
+  /\b(epstein|melania|murder|shooting|gift guide|black friday|cyber monday|deals?|best gifts|box office|movie review|world cup|avengers|celebrity|horoscope|netflix|disney\+|oscar|grammy|nfl|nba|soccer|football|tennis|recipe|travel guide|christmas gift|holiday gift|dating|divorce)\b/i;
+
+const PURE_POLITICS_PATTERN =
+  /\b(election|senate hearing|democrat|republican|weapons package|arms sale|espionage|spies|sabotage|airstrike|ceasefire|missile|military strike|indict|supreme court|parliament|lawmakers|protest|abortion|nato|pentagon|zelensky|gaza|hamas|white house|congress|biden|trump|putin)\b/i;
+
+const MARKET_ECON_ALLOW_PATTERN =
+  /\b(oil|gas|crude|opec|tariff|tariffs|trade|inflation|fed|federal reserve|ecb|gdp|bond|treasury|yield|stock|stocks|market|markets|bank|banking|dollar|euro|gold|semiconductor|chip|chips|ai|economy|economic|recession|shipping|supply chain|energy|sanction|sanctions|central bank|rate cut|interest rate)\b/i;
+
+function isBlockedFallbackItem(item: RssItem): boolean {
+  const text = `${item.title} ${item.description}`;
+  if (HARD_BLOCK_PATTERN.test(text)) return true;
+  if (PURE_POLITICS_PATTERN.test(text) && !MARKET_ECON_ALLOW_PATTERN.test(text)) return true;
+  return false;
+}
 
 const BRIEFING_JSON_SCHEMA = {
   type: 'object',
@@ -862,8 +885,24 @@ function isTransientGeminiError(err: any): boolean {
     msg.includes('resource_exhausted') ||
     msg.includes('unavailable') ||
     msg.includes('overloaded') ||
-    msg.includes('timeout')
+    msg.includes('timeout') ||
+    msg.includes('high demand') ||
+    msg.includes('timed out') ||
+    msg.includes('econnreset') ||
+    msg.includes('fetch failed') ||
+    msg.includes('deadline') ||
+    msg.includes('temporarily')
   );
+}
+
+function isPermanentModelError(err: any): boolean {
+  if (isTransientGeminiError(err)) return false;
+  const status = Number(err?.status ?? err?.statusCode ?? err?.code ?? 0);
+  if (status === 400 || status === 403 || status === 404) {
+    return true;
+  }
+  const msg = String(err?.message || err || '');
+  return /not found|is not supported|invalid_argument|permission_denied|api key not valid/i.test(msg);
 }
 
 function sanitizeErrorSummary(err: any): string {
@@ -885,17 +924,32 @@ async function callGeminiWithFallback(
   const client = new GoogleGenAI({
     apiKey: key,
     httpOptions: {
-      timeout: 60_000,
+      timeout: GEMINI_CALL_TIMEOUT_MS,
       retryOptions: { attempts: 1 }
     }
   });
   const errors: string[] = [];
+  const totalPasses = GEMINI_PASS_DELAYS_MS.length + 1;
+  const overallStartMs = Date.now();
+  const permanentSkipModels = new Set<string>();
+  let budgetExhausted = false;
 
-  for (let pass = 1; pass <= 2; pass++) {
+  for (let pass = 1; pass <= totalPasses; pass++) {
     for (const model of FREE_TIER_MODELS) {
+      if (Date.now() - overallStartMs >= MAX_TOTAL_GEMINI_MS) {
+        console.warn(
+          `[Gemini] Time budget exhausted (${Math.round(MAX_TOTAL_GEMINI_MS / 1000)}s); stopping retries.`
+        );
+        budgetExhausted = true;
+        break;
+      }
+      if (permanentSkipModels.has(model)) {
+        continue;
+      }
+
       const startedAt = Date.now();
       try {
-        console.log(`[Gemini] Requesting ${label} curation from ${model} (pass ${pass}/2)...`);
+        console.log(`[Gemini] Requesting ${label} curation from ${model} (pass ${pass}/${totalPasses})...`);
         const interaction = await withTimeout(
           client.interactions.create(
             {
@@ -910,11 +964,11 @@ async function callGeminiWithFallback(
               }
             },
             {
-              timeout_ms: 60_000,
+              timeout_ms: GEMINI_CALL_TIMEOUT_MS,
               retries: { strategy: 'none' }
             }
           ),
-          65_000,
+          GEMINI_OUTER_TIMEOUT_MS,
           `Gemini ${model}`
         );
 
@@ -931,14 +985,34 @@ async function callGeminiWithFallback(
       } catch (err: any) {
         const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
         const summary = sanitizeErrorSummary(err);
-        console.warn(`[Gemini] ${model} pass ${pass}/2 failed after ${elapsedSec}s: ${summary}`);
+        console.warn(`[Gemini] ${model} pass ${pass}/${totalPasses} failed after ${elapsedSec}s: ${summary}`);
         errors.push(`${model}#${pass} (${elapsedSec}s): ${summary}`);
+        if (isPermanentModelError(err)) {
+          permanentSkipModels.add(model);
+          console.warn(`[Gemini] Marking ${model} as permanently skipped for this run.`);
+        }
       }
     }
 
-    if (pass === 1) {
-      console.warn('[Gemini] All free-tier models failed on pass 1/2; waiting 8s before pass 2/2...');
-      await new Promise((resolve) => setTimeout(resolve, 8_000));
+    if (budgetExhausted) break;
+    if (permanentSkipModels.size >= FREE_TIER_MODELS.length) {
+      console.warn('[Gemini] All configured models returned permanent errors; stopping retries early.');
+      break;
+    }
+
+    if (pass < totalPasses) {
+      const waitMs = GEMINI_PASS_DELAYS_MS[pass - 1];
+      const remainingMs = MAX_TOTAL_GEMINI_MS - (Date.now() - overallStartMs);
+      if (remainingMs <= waitMs) {
+        console.warn(
+          `[Gemini] Remaining time budget (${Math.round(remainingMs / 1000)}s) is insufficient for ${Math.round(waitMs / 1000)}s backoff; stopping retries.`
+        );
+        break;
+      }
+      console.warn(
+        `[Gemini] All free-tier models failed on pass ${pass}/${totalPasses}; waiting ${Math.round(waitMs / 1000)}s before pass ${pass + 1}/${totalPasses}...`
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }
 
@@ -1009,7 +1083,7 @@ async function collectSectionArticles(
       const item = items[idx];
       if (!canUseItem(item, idx)) continue;
       if (!prefCats.includes(item.category)) continue;
-      if (FALLBACK_BLOCK_PATTERN.test(`${item.title} ${item.description}`)) continue;
+      if (isBlockedFallbackItem(item)) continue;
       fallbackPool.push({ idx, item });
     }
     fallbackPool.sort(
@@ -1080,7 +1154,7 @@ export function buildMockBriefing(
       for (let i = 0; i < items.length && out.length < count; i++) {
         const it = items[i];
         if (usedIds.has(i + 1) || !it.fullTextEligible || it.category !== cat) continue;
-        if (FALLBACK_BLOCK_PATTERN.test(`${it.title} ${it.description}`)) continue;
+        if (isBlockedFallbackItem(it)) continue;
         usedIds.add(i + 1);
         out.push(i + 1);
       }
@@ -1144,6 +1218,125 @@ export function buildMockBriefing(
       titleRu: ev.title,
       noteRu: 'Ключевой индикатор для оценки ставок, инфляции и деловой активности.'
     }))
+  };
+}
+
+export function buildFallbackBriefing(
+  items: RssItem[],
+  calendarEvents: MacroCalendarEvent[],
+  mode: 'daily' | 'weekly'
+): DailyBriefing {
+  const usedIds = new Set<number>();
+  const usedTitles = new Set<string>();
+  const targetCount = mode === 'weekly' ? 12 : 10;
+
+  const canPick = (it: RssItem, idOneBased: number): boolean => {
+    if (usedIds.has(idOneBased) || !it.fullTextEligible) return false;
+    if (isBlockedFallbackItem(it)) return false;
+    const titleKey = normalizeTitleKey(it.title);
+    if (titleKey && usedTitles.has(titleKey)) return false;
+    return true;
+  };
+
+  const pickIds = (cats: RssFeedConfig['category'][], count: number): number[] => {
+    const out: number[] = [];
+    for (const cat of cats) {
+      for (let i = 0; i < items.length && out.length < count; i++) {
+        const it = items[i];
+        const id = i + 1;
+        if (it.category !== cat || !canPick(it, id)) continue;
+        usedIds.add(id);
+        const titleKey = normalizeTitleKey(it.title);
+        if (titleKey) usedTitles.add(titleKey);
+        out.push(id);
+      }
+    }
+    if (out.length < 6) {
+      for (let i = 0; i < items.length && out.length < Math.min(count, 6); i++) {
+        const it = items[i];
+        const id = i + 1;
+        if (!canPick(it, id)) continue;
+        usedIds.add(id);
+        const titleKey = normalizeTitleKey(it.title);
+        if (titleKey) usedTitles.add(titleKey);
+        out.push(id);
+      }
+    }
+    return out;
+  };
+
+  const econIds = pickIds(getPreferredCategoriesForSection('global_economy'), targetCount);
+  const macroIds = pickIds(getPreferredCategoriesForSection('macro_markets'), targetCount);
+  const techIds = pickIds(getPreferredCategoriesForSection('tech_ai'), targetCount);
+
+  const truncate = (text: string, maxLen: number): string =>
+    text.length > maxLen ? `${text.slice(0, maxLen - 1).trimEnd()}…` : text;
+
+  const bulletsFromIds = (ids: number[]): string[] =>
+    ids.slice(0, 3).map((id) => `${truncate(items[id - 1].title, 150)} (${items[id - 1].source})`);
+
+  const paywalledHighlights: PaywalledHighlight[] = [];
+  const seenPaywallTitles = new Set<string>();
+  for (const it of items) {
+    if (paywalledHighlights.length >= 4) break;
+    if (it.fullTextEligible || isBlockedFallbackItem(it)) continue;
+    const key = normalizeTitleKey(it.title);
+    if (!key || seenPaywallTitles.has(key)) continue;
+    seenPaywallTitles.add(key);
+    paywalledHighlights.push({
+      headline: it.title,
+      summary: it.description || 'Краткий заголовок из закрытого делового издания.',
+      source: it.source
+    });
+  }
+
+  const keyThemesToWatch = calendarEvents.slice(0, 3).map((ev) => {
+    const when =
+      mode === 'weekly'
+        ? `${ev.weekdayRu} ${ev.dayMonthRu}, ${ev.timeTallinn}`
+        : ev.timeTallinn;
+    return `${when} (Таллин) — ${ev.countryRu}: ${ev.title}`;
+  });
+  keyThemesToWatch.push(
+    'Динамика нефти, сырьевых рынков, валют и мировой логистики.',
+    'Ключевые новости по технологиям, полупроводникам и искусственному интеллекту.'
+  );
+
+  return {
+    executiveHeadline:
+      mode === 'weekly'
+        ? 'Резервный выпуск «Итоги недели»: полные статьи и проверенный макрокалендарь (без ИИ-перевода из-за временной нагрузки на Gemini)'
+        : 'Резервный утренний выпуск: полные статьи и проверенный макрокалендарь (без ИИ-перевода из-за временной нагрузки на Gemini)',
+    executiveOverview:
+      mode === 'weekly'
+        ? 'Сервис ИИ временно испытывал высокую нагрузку, поэтому это воскресное досье автоматически собрано в резервном режиме напрямую из проверенных деловых источников и подтверждённого макрокалендаря по времени Таллина. Все полные оригинальные статьи недели сохранены для глубокого анализа и подкаста в NotebookLM.'
+        : 'Сервис ИИ временно испытывал высокую нагрузку, поэтому этот утренний выпуск автоматически собран в резервном режиме напрямую из проверенных деловых источников и подтверждённого макрокалендаря по времени Таллина. Все полные оригинальные статьи сохранены для глубокого анализа и подкаста в NotebookLM.',
+    sections: [
+      {
+        id: 'global_economy',
+        title: 'Мировая экономика, торговля и энергетика',
+        sectionOverview: 'Подборка полных материалов об энергетике, мировой экономике, торговле и бизнесе из проверенных источников (резервный режим без ИИ-перевода).',
+        telegramBullets: bulletsFromIds(econIds),
+        selectedItemIds: econIds
+      },
+      {
+        id: 'macro_markets',
+        title: 'Макроэкономика и рынки',
+        sectionOverview: 'Подборка полных материалов по макроэкономике, ставкам, валютам и финансовым рынкам (резервный режим без ИИ-перевода).',
+        telegramBullets: bulletsFromIds(macroIds),
+        selectedItemIds: macroIds
+      },
+      {
+        id: 'tech_ai',
+        title: 'Технологии и ИИ',
+        sectionOverview: 'Подборка полных материалов о технологиях, полупроводниках, облаках и ИИ (резервный режим без ИИ-перевода).',
+        telegramBullets: bulletsFromIds(techIds),
+        selectedItemIds: techIds
+      }
+    ],
+    paywalledHighlights,
+    keyThemesToWatch,
+    calendarNotes: []
   };
 }
 
@@ -1876,10 +2069,21 @@ export async function runDailyNews(options: DailyNewsRunOptions): Promise<DailyN
     modelUsed = 'mock';
     console.log('[Daily News] Running in --mock mode (skipping Gemini API & Telegram send).');
   } else {
+    if (!process.env.GEMINI_API_KEY) {
+      throw new Error('GEMINI_API_KEY environment variable is not set.');
+    }
     const prompt = buildDailyUserPrompt(items, dateRu, rawCalendar);
-    const synthesized = await callGeminiWithFallback(DAILY_SYSTEM_INSTRUCTION, prompt, 'daily dossier');
-    briefing = synthesized.briefing;
-    modelUsed = synthesized.modelUsed;
+    try {
+      const synthesized = await callGeminiWithFallback(DAILY_SYSTEM_INSTRUCTION, prompt, 'daily dossier');
+      briefing = synthesized.briefing;
+      modelUsed = synthesized.modelUsed;
+    } catch (err: any) {
+      console.warn(
+        `[Daily News] Gemini unavailable after all retries (${sanitizeErrorSummary(err)}); switching to deterministic fallback-no-ai dossier.`
+      );
+      briefing = buildFallbackBriefing(items, rawCalendar, 'daily');
+      modelUsed = 'fallback-no-ai';
+    }
   }
 
   const dossierSections = await collectSectionArticles(briefing, items, 6);
@@ -1959,10 +2163,21 @@ export async function runWeeklyNews(options: WeeklyNewsRunOptions): Promise<Dail
     modelUsed = 'mock';
     console.log('[Weekly News] Running in --mock mode (skipping Gemini API & Telegram send).');
   } else {
+    if (!process.env.GEMINI_API_KEY) {
+      throw new Error('GEMINI_API_KEY environment variable is not set.');
+    }
     const prompt = buildWeeklyUserPrompt(items, archives, weekRangeRu, nextWeekCalendar);
-    const synthesized = await callGeminiWithFallback(WEEKLY_SYSTEM_INSTRUCTION, prompt, 'weekly dossier');
-    briefing = synthesized.briefing;
-    modelUsed = synthesized.modelUsed;
+    try {
+      const synthesized = await callGeminiWithFallback(WEEKLY_SYSTEM_INSTRUCTION, prompt, 'weekly dossier');
+      briefing = synthesized.briefing;
+      modelUsed = synthesized.modelUsed;
+    } catch (err: any) {
+      console.warn(
+        `[Weekly News] Gemini unavailable after all retries (${sanitizeErrorSummary(err)}); switching to deterministic fallback-no-ai dossier.`
+      );
+      briefing = buildFallbackBriefing(items, nextWeekCalendar, 'weekly');
+      modelUsed = 'fallback-no-ai';
+    }
   }
 
   const dossierSections = await collectSectionArticles(briefing, items, 8);
